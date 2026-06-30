@@ -2,7 +2,7 @@ import express from 'express'
 import cors from 'cors'
 import QRCode from 'qrcode'
 import pino from 'pino'
-import { existsSync, mkdirSync } from 'fs'
+import { existsSync, mkdirSync, rmSync } from 'fs'
 import {
   makeWASocket,
   useMultiFileAuthState,
@@ -23,51 +23,82 @@ const logger = pino({ level: 'silent' })
 let sock = null
 let isReady = false
 let qrCodeString = null
+let isConnecting = false
 
 if (!existsSync(SESSION_DIR)) mkdirSync(SESSION_DIR)
 
 // ===== INISIALISASI BAILEYS =====
 async function connectWA() {
-  const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR)
-  const { version } = await fetchLatestBaileysVersion()
+  if (isConnecting) return
+  isConnecting = true
 
-  sock = makeWASocket({
-    version,
-    auth: state,
-    logger,
-    browser: ['Absensi Sekolah', 'Chrome', '1.0.0'],
-  })
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR)
 
-  // Event: QR Code
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update
-
-    if (qr) {
-      qrCodeString = qr
-      isReady = false
-      console.log('\n📱 Scan QR Code di terminal atau buka http://localhost:' + PORT + '/qr\n')
+    let version
+    try {
+      const result = await fetchLatestBaileysVersion()
+      version = result.version
+      console.log('📡 Versi Baileys terbaru:', version.join('.'))
+    } catch (e) {
+      version = [2, 3000, 1023454106]
+      console.warn('⚠️ Gagal ambil versi terbaru, pakai versi fallback:', version.join('.'))
     }
 
-    if (connection === 'open') {
-      isReady = true
-      qrCodeString = null
-      console.log('✅ WhatsApp terhubung! Siap kirim pesan.')
-    }
+    sock = makeWASocket({
+      version,
+      auth: state,
+      logger,
+      browser: ['Absensi Sekolah', 'Chrome', '1.0.0'],
+      connectTimeoutMs: 30000,
+      keepAliveIntervalMs: 30000,
+      retryRequestDelayMs: 2000,
+    })
 
-    if (connection === 'close') {
-      isReady = false
-      const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut
-      console.log('❌ Koneksi terputus. Reconnect:', shouldReconnect)
-      if (shouldReconnect) {
-        setTimeout(connectWA, 3000)
-      } else {
-        console.log('⚠️  Logged out! Hapus folder wa-session/ lalu restart server.')
+    // Event: QR Code & Connection
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update
+
+      if (qr) {
+        qrCodeString = qr
+        isReady = false
+        isConnecting = false
+        console.log('\n📱 QR Code siap! Buka http://localhost:' + PORT + '/qr untuk scan\n')
       }
-    }
-  })
 
-  // Simpan credentials setiap update
-  sock.ev.on('creds.update', saveCreds)
+      if (connection === 'open') {
+        isReady = true
+        isConnecting = false
+        qrCodeString = null
+        console.log('✅ WhatsApp terhubung! Siap kirim pesan.')
+      }
+
+      if (connection === 'close') {
+        isReady = false
+        isConnecting = false
+        const statusCode = lastDisconnect?.error?.output?.statusCode
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut
+
+        console.log('❌ Koneksi terputus. Status:', statusCode, '| Reconnect:', shouldReconnect)
+
+        if (shouldReconnect) {
+          console.log('🔄 Mencoba reconnect dalam 3 detik...')
+          setTimeout(connectWA, 3000)
+        } else {
+          console.log('⚠️  Session logout! Hapus session via http://localhost:' + PORT + '/logout lalu restart.')
+        }
+      }
+    })
+
+    // Simpan credentials setiap update
+    sock.ev.on('creds.update', saveCreds)
+
+  } catch (err) {
+    isConnecting = false
+    console.error('❌ Error saat connectWA:', err.message)
+    console.log('🔄 Retry dalam 5 detik...')
+    setTimeout(connectWA, 5000)
+  }
 }
 
 // ===== FORMAT NOMOR =====
@@ -82,27 +113,114 @@ function formatNomor(nomor) {
 
 // Status
 app.get('/status', (req, res) => {
-  res.json({ ready: isReady, message: isReady ? 'WhatsApp terhubung' : 'Belum terhubung' })
+  res.json({
+    ready: isReady,
+    connecting: isConnecting,
+    hasQR: !!qrCodeString,
+    message: isReady ? 'WhatsApp terhubung' : (qrCodeString ? 'Menunggu scan QR' : (isConnecting ? 'Sedang konek...' : 'Belum terhubung'))
+  })
 })
 
 // QR Code di browser
 app.get('/qr', async (req, res) => {
-  if (isReady) return res.send('<h2 style="font-family:sans-serif;text-align:center;padding:40px">✅ WhatsApp sudah terhubung!</h2>')
-  if (!qrCodeString) return res.send('<h2 style="font-family:sans-serif;text-align:center;padding:40px">⏳ Menunggu QR... Refresh halaman ini.</h2><script>setTimeout(()=>location.reload(),3000)</script>')
+  if (isReady) {
+    return res.send(`
+      <html><body style="text-align:center;font-family:sans-serif;padding:40px;background:#f0f4f8">
+        <h2 style="color:#25D366">✅ WhatsApp sudah terhubung!</h2>
+        <p>Gateway siap mengirim pesan.</p>
+        <p><a href="/status">Cek Status JSON</a></p>
+      </body></html>
+    `)
+  }
+
+  if (!qrCodeString) {
+    return res.send(`
+      <html><body style="text-align:center;font-family:sans-serif;padding:40px;background:#f0f4f8">
+        <h2>⏳ Menunggu QR Code...</h2>
+        <p>Server sedang inisialisasi. Halaman refresh otomatis.</p>
+        <p style="color:#999;font-size:12px">Jika lama, coba <a href="/logout">logout</a> lalu <a href="/qr">refresh</a></p>
+        <script>setTimeout(()=>location.reload(), 3000)</script>
+      </body></html>
+    `)
+  }
 
   try {
     const qrImage = await QRCode.toDataURL(qrCodeString)
     res.send(`
       <html><body style="text-align:center;font-family:sans-serif;padding:40px;background:#f0f4f8">
         <h2>📱 Scan QR Code dengan WhatsApp</h2>
-        <img src="${qrImage}" style="width:280px;height:280px;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,0.15)" />
-        <p style="color:#666">WhatsApp → Perangkat Tertaut → Tautkan Perangkat</p>
-        <p style="color:#999;font-size:12px">Halaman refresh otomatis setiap 5 detik</p>
-        <script>setTimeout(()=>location.reload(),5000)</script>
+        <img src="${qrImage}" style="width:300px;height:300px;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,0.15)" />
+        <p style="color:#555">WhatsApp → <b>Perangkat Tertaut</b> → <b>Tautkan Perangkat</b></p>
+        <p style="color:#999;font-size:12px">Halaman refresh otomatis setiap 5 detik | <a href="/logout">Logout/Reset Session</a></p>
+        <script>setTimeout(()=>location.reload(), 5000)</script>
       </body></html>
     `)
   } catch (e) {
-    res.send('<h2>Error generate QR</h2>')
+    res.send('<h2>Error generate QR: ' + e.message + '</h2>')
+  }
+})
+
+// QR Code as JSON (untuk frontend React)
+app.get('/qr-json', async (req, res) => {
+  if (isReady) return res.json({ status: 'connected', qr: null })
+  if (!qrCodeString) return res.json({ status: 'waiting', qr: null })
+
+  try {
+    const qrImage = await QRCode.toDataURL(qrCodeString)
+    res.json({ status: 'qr', qr: qrImage })
+  } catch (e) {
+    res.status(500).json({ status: 'error', message: e.message })
+  }
+})
+
+// Logout & hapus session (untuk scan ulang)
+app.post('/logout', async (req, res) => {
+  try {
+    if (sock) {
+      try { await sock.logout() } catch (_) {}
+      try { sock.end() } catch (_) {}
+      sock = null
+    }
+    isReady = false
+    qrCodeString = null
+    isConnecting = false
+
+    // Hapus folder session
+    if (existsSync(SESSION_DIR)) {
+      rmSync(SESSION_DIR, { recursive: true, force: true })
+      mkdirSync(SESSION_DIR)
+    }
+
+    console.log('🗑️ Session dihapus. Restart koneksi...')
+    setTimeout(connectWA, 1000)
+    res.json({ success: true, message: 'Session dihapus. QR Code baru akan muncul.' })
+  } catch (e) {
+    res.status(500).json({ success: false, message: e.message })
+  }
+})
+
+// GET logout (bisa dari browser langsung)
+app.get('/logout', async (req, res) => {
+  try {
+    if (sock) {
+      try { await sock.logout() } catch (_) {}
+      try { sock.end() } catch (_) {}
+      sock = null
+    }
+    isReady = false
+    qrCodeString = null
+    isConnecting = false
+
+    if (existsSync(SESSION_DIR)) {
+      rmSync(SESSION_DIR, { recursive: true, force: true })
+      mkdirSync(SESSION_DIR)
+    }
+
+    console.log('🗑️ Session dihapus via browser. Restart koneksi...')
+    setTimeout(connectWA, 1000)
+    res.redirect('/qr')
+  } catch (e) {
+    res.send('<h2>Error logout: ' + e.message + '</h2>')
   }
 })
 
@@ -110,7 +228,7 @@ app.get('/qr', async (req, res) => {
 app.post('/send', async (req, res) => {
   const { nomor, pesan } = req.body
   if (!nomor || !pesan) return res.status(400).json({ success: false, message: 'nomor dan pesan wajib diisi' })
-  if (!isReady) return res.status(503).json({ success: false, message: 'WhatsApp belum terhubung' })
+  if (!isReady) return res.status(503).json({ success: false, message: 'WhatsApp belum terhubung. Cek /status atau scan QR di /qr' })
 
   try {
     const jid = formatNomor(nomor)
@@ -136,7 +254,6 @@ app.post('/send-bulk', async (req, res) => {
       await sock.sendMessage(jid, { text: item.pesan })
       results.push({ nomor: item.nomor, success: true })
       console.log(`✅ Terkirim ke ${item.nomor}`)
-      // Delay 1.5 detik antar pesan agar tidak kena spam filter
       await new Promise(r => setTimeout(r, 1500))
     } catch (error) {
       results.push({ nomor: item.nomor, success: false, error: error.message })
@@ -175,14 +292,12 @@ app.post('/send-bulk-image', async (req, res) => {
       const pesanFinal = item.pesan || caption || ''
 
       if (imageBuffer) {
-        // Kirim gambar + caption
         await sock.sendMessage(jid, {
           image: imageBuffer,
           caption: pesanFinal,
           mimetype: 'image/jpeg',
         })
       } else {
-        // Fallback: kirim teks saja
         await sock.sendMessage(jid, { text: pesanFinal })
       }
 
@@ -202,7 +317,9 @@ app.post('/send-bulk-image', async (req, res) => {
 
 // Start
 app.listen(PORT, () => {
-  console.log(`🚀 WA Gateway (Baileys) berjalan di http://localhost:${PORT}`)
-  console.log(`📱 Buka http://localhost:${PORT}/qr untuk scan QR Code`)
+  console.log(`\n🚀 WA Gateway (Baileys) berjalan di http://localhost:${PORT}`)
+  console.log(`📱 Scan QR   : http://localhost:${PORT}/qr`)
+  console.log(`📊 Status    : http://localhost:${PORT}/status`)
+  console.log(`🗑️  Logout    : http://localhost:${PORT}/logout\n`)
   connectWA()
 })
